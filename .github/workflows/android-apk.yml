@@ -1,0 +1,90 @@
+name: Build VEXO APK
+
+# Se lance tout seul quand vous envoyez des fichiers, ou à la main :
+# onglet Actions > Build VEXO APK > Run workflow.
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write   # pour publier VEXO.apk dans « Releases » (lien de téléchargement direct)
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      # Deux cas possibles : le projet est directement dans le dépôt,
+      # ou il est envoyé sous forme d'un fichier ZIP (pratique depuis un téléphone).
+      - name: Préparer le projet
+        run: |
+          if [ -f package.json ] && [ -d android ]; then
+            P="$GITHUB_WORKSPACE"
+          else
+            Z=$(ls VEXO_PROJET.zip 2>/dev/null || ls ./*.zip 2>/dev/null | head -1)
+            [ -n "$Z" ] || { echo "Aucun projet trouvé : envoyez VEXO_PROJET.zip dans le dépôt."; exit 1; }
+            echo "Projet trouvé dans : $Z"
+            mkdir -p "$RUNNER_TEMP/src" && unzip -q -o "$Z" -d "$RUNNER_TEMP/src"
+            F=$(find "$RUNNER_TEMP/src" -name package.json -not -path '*/node_modules/*' | head -1)
+            [ -n "$F" ] || { echo "package.json introuvable dans le ZIP"; exit 1; }
+            P=$(dirname "$F")
+          fi
+          test -d "$P/android" || { echo "Dossier android introuvable dans $P"; exit 1; }
+          echo "PROJECT_DIR=$P" >> "$GITHUB_ENV"
+          echo "Projet : $P"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0"
+
+      - name: Installer les dépendances web
+        run: cd "$PROJECT_DIR" && npm install --no-audit --no-fund
+
+      - name: Compiler VEXO et synchroniser Capacitor
+        run: cd "$PROJECT_DIR" && npm run android:sync
+
+      - name: Compiler l'APK (debug, signé automatiquement)
+        run: |
+          cd "$PROJECT_DIR/android"
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Vérifier que l'APK est valide
+        run: |
+          APK="$PROJECT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
+          "$BT/aapt2" dump badging "$APK" | grep -E "^package:|application-label:|sdkVersion|targetSdkVersion"
+          unzip -l "$APK" | grep -E "assets/public/(index.html|app.js)|classes.dex|AndroidManifest.xml"
+          mkdir -p "$GITHUB_WORKSPACE/out" && cp "$APK" "$GITHUB_WORKSPACE/out/VEXO.apk"
+          ls -l "$GITHUB_WORKSPACE/out/VEXO.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VEXO-apk
+          path: out/VEXO.apk
+          if-no-files-found: error
+
+      - name: Publier VEXO.apk (lien de téléchargement direct)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="apk-build-${{ github.run_number }}"
+          gh release create "$TAG" out/VEXO.apk \
+            --title "VEXO APK (build ${{ github.run_number }})" \
+            --notes "APK Android debug de VEXO, signé automatiquement. Téléchargez VEXO.apk puis ouvrez-le sur le téléphone."
+          echo "Lien direct : https://github.com/${{ github.repository }}/releases/download/$TAG/VEXO.apk" >> "$GITHUB_STEP_SUMMARY"
+          
